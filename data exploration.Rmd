@@ -1,0 +1,275 @@
+---
+title: "Data Exploration"
+output: pdf_document
+date: "2026-11-24"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(tidyverse)
+library(corrplot)
+library(DescTools)
+```
+
+## Load Data
+
+```{r}
+clean.dat <- read_csv("clean_diabetic_data.csv")
+```
+
+## Explore the response variable
+
+```{r}
+table(clean.dat$readmitted_30)
+prop.table(table(clean.dat$readmitted_30))
+```
+
+```{r}
+ggplot(clean.dat, aes(x = factor(readmitted_30),
+                      fill = factor(readmitted_30))) +
+  geom_bar() +
+  labs(title = "Distribution of 30-Day Readmission",
+       x = "Readmitted Within 30 Days",
+       y = "Number of Patints") +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+
+## Univariate exploratory analysis
+
+### Numerical variables
+
+```{r}
+numeric_vars <- c("time_in_hospital", 
+                  "num_lab_procedures",
+                  "num_medications",
+                  "number_outpatient",
+                  "number_emergency",
+                  "number_inpatient",
+                  "number_diagnoses")
+summary(clean.dat[numeric_vars])
+```
+
+
+```{r}
+clean.dat %>% select(all_of(numeric_vars)) %>%
+  pivot_longer(cols = everything(),
+               names_to = "Variable",
+               values_to = "Value") %>%
+  ggplot(aes(x = Value)) + 
+  geom_histogram(bins = 30,
+                 fill = "steelblue",
+                 color = "white") +
+  facet_wrap(~ Variable, scales = "free") + 
+  labs(title = "Distributions of Numerical Predictors",
+       x = NULL,
+       y = "Frequency") +
+  theme_minimal()
+```
+
+### Categorical Variables
+
+```{r}
+ggplot(clean.dat, aes(x = age)) +
+  geom_bar(fill = "steelblue") +
+  labs(title = "Distribution of Patient Age",
+       x = "Age Group",
+       y = "Number of Patients") +
+  theme_minimal()
+```
+
+## Reproduce and extend Table 3 from paper
+
+```{r}
+summarize_categorical <- function(data, variable) {
+  data %>%
+    group_by({{ variable }}) %>%
+    summarise(
+      Encounters = n(),
+      Readmitted = sum(readmitted_30 == 1),
+      Readmitted_Rate = mean(readmitted_30 == 1) * 100,
+      .groups = "drop") %>%
+    mutate(Percent_Population = Encounters / sum(Encounters) * 100)
+}
+```
+
+
+```{r}
+summarize_categorical(clean.dat, age)
+summarize_categorical(clean.dat, race)
+summarize_categorical(clean.dat, gender)
+summarize_categorical(clean.dat, A1Cresult)
+summarize_categorical(clean.dat, change)
+summarize_categorical(clean.dat, diabetesMed)
+```
+
+
+## Bivariate exploratory analysis
+
+### Categorical predictors vs. readmission
+
+```{r}
+plot_readmission <- function(data, variable) {
+  data %>%
+    group_by({{ variable }}) %>%
+    summarise(rate = mean(readmitted_30 == 1),
+              .groups = "drop") %>%
+    ggplot(aes(x = {{ variable }}, y = rate)) +
+    geom_col(fill = "steelblue") + 
+    geom_hline(
+      yintercept = mean(data$readmitted_30 == 1),
+      color = "red",
+      linetype = "dashed") +
+    scale_y_continuous(labels = scales::percent) +
+    labs(x = NULL, 
+         y = "30-Day Readmission Rate") +
+    theme_minimal() +
+    theme(axis.text.x = element_text(angle = 45, hjust = 1))
+}
+```
+
+
+```{r}
+plot_readmission(clean.dat, age)
+plot_readmission(clean.dat, race)
+plot_readmission(clean.dat, A1Cresult)
+plot_readmission(clean.dat, change)
+plot_readmission(clean.dat, discharge_disposition_id)
+```
+
+
+
+### Numerical predictors vs. readmission
+
+```{r}
+clean.dat %>%
+  select(readmitted_30, all_of(numeric_vars)) %>%
+  pivot_longer(cols = -readmitted_30,
+               names_to = "Variable",
+               values_to = "Value") %>%
+  ggplot(aes(x = factor(readmitted_30),
+             y = Value,
+             fill = factor(readmitted_30))) + 
+  geom_boxplot() + 
+  facet_wrap(~ Variable, scales = "free_y") +
+  labs(title = "Numerical Predictors by Readmission Status",
+       x = "30-Day Readmission", 
+       y = NULL) +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+
+```{r}
+clean.dat %>%
+  group_by(readmitted_30) %>%
+  summarise(across(all_of(numeric_vars), 
+                   list(mean = mean, median = median, sd = sd),
+                   na.rm = TRUE))
+```
+
+
+## Examine relationships among predictors
+
+### Correlation matrix for numerical predictors
+
+```{r}
+cor_matrix <- cor(clean.dat[numeric_vars], 
+                  use = "complete.obs", 
+                  method = "spearman")
+
+corrplot(cor_matrix,
+         method = "color",
+         type = "upper",
+         addCoef.col = "black",
+         tl.col = "black",
+         tl.srt = 45,
+         number.cex = 0.7)
+```
+
+
+
+### Relationships among categorical predictors
+
+```{r}
+CramerV(table(clean.dat$A1Cresult, clean.dat$change))
+CramerV(table(clean.dat$change, clean.dat$diabetesMed))
+CramerV(table(clean.dat$age, clean.dat$discharge_disposition_id))
+```
+
+## Investigate linearity of the logit
+
+```{r}
+plot_logit <- function(data, variable) {
+  data %>%
+    group_by({{ variable }}) %>%
+    summarise(
+      n = n(), 
+      events = sum(readmitted_30 == 1),
+      probability = (events + 0.5) / (n + 1),
+      logit = log(probability / (1 - probability)),
+      .groups = "drop") %>%
+    ggplot(aes(x = {{ variable }}, y = logit)) +
+    geom_point(aes(size = n)) + 
+    geom_line() +
+    geom_smooth(method = "lm",
+                se = FALSE,
+                color = "red",
+                linetype = "dashed") +
+    labs(title = paste("Empirical Logit of Readmission vs.", 
+                       deparse(substitute(variable))),
+         x = deparse(substitute(variable)),
+         y = "Log-Odds of Readmission",
+         size = "Sample Size") +
+    theme_minimal()
+}
+```
+
+
+
+```{r}
+plot_logit(clean.dat, time_in_hospital)
+plot_logit(clean.dat, num_lab_procedures)
+plot_logit(clean.dat, num_procedures)
+plot_logit(clean.dat, num_medications)
+plot_logit(clean.dat, number_outpatient)
+plot_logit(clean.dat, number_emergency)
+plot_logit(clean.dat, number_inpatient)
+plot_logit(clean.dat, number_diagnoses)
+```
+
+
+## Explore potential interaction effects
+
+### HbA1c and primary diagnosis
+
+```{r}
+table(clean.dat$diagnosis_group)
+```
+
+```{r}
+clean.dat %>%
+  filter(diagnosis_group %in% c("Diabetes", 
+                                "Circulatory", 
+                                "Respiratory")) %>%
+  group_by(A1Cresult, diagnosis_group) %>%
+  summarise(
+    n = n(), 
+    rate = mean(readmitted_30 == 1),
+    .groups = "drop") %>%
+  ggplot(aes(x = A1Cresult,
+             y = rate, 
+             color = diagnosis_group,
+             group = diagnosis_group)) +
+  geom_point(size = 3) +
+  geom_line() + 
+  scale_y_continuous(labels = scales::percent) +
+  labs(title = "Readmission by HbA1c and Primary Diagnosis",
+       x = "HbA1c Results",
+       y = "30-Day Readmission Rate",
+       color = "Primary Diagnosis") +
+  theme_minimal()
+```
+
+
