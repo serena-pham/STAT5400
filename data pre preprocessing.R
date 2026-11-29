@@ -16,12 +16,20 @@ unique.patient.dat <- diabetes.dat |>
   select(-payer_code, -weight) |> 
   
   # Add 'Missing' coding to 'medical_specialty' column 
+  # And 'Unknown' coding to 'race' column
   
-  mutate(medical_specialty = if_else(
-    medical_specialty == "?",
-    "Missing",
-    medical_specialty)
-    ) |> 
+  mutate(
+    medical_specialty = if_else(
+      medical_specialty == "?",
+      "Missing",
+      medical_specialty
+      ),
+    race = if_else(
+      race == "?",
+      "Unknown",
+      race
+    )
+  ) |> 
   
   # Filter to encounters that did not end in death or hospice
   # "discharge_disposition_id" != 11, 13, 14, 19, 20, 21
@@ -63,7 +71,17 @@ unique.patient.dat <- diabetes.dat |>
                                      TRUE ~ "Other"),
          
          diagnosis_group = factor(diagnosis_group)) %>%
-  select(-diag_1_numeric)
+  select(-diag_1_numeric) |> 
+  
+  # Mutate to create A1c test column
+  
+  mutate(
+    A1Ctest = if_else(
+      A1Cresult == "None",
+      "No",
+      "Yes"
+    )
+  )
 
   # yields 69973 observations (slightly less than reported by the paper...)
 

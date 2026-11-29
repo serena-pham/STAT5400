@@ -1,0 +1,585 @@
+---
+title: "Logistic Regression Model"
+date: "`r Sys.Date()`"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(tidyverse)
+library(corrplot)
+library(DescTools)
+library(car)
+library(glmnet)
+library(pROC)
+library(MASS)
+library(caret)
+library(yardstick)
+```
+
+## Load Data
+
+```{r}
+clean.dat <- read.csv("clean_diabetic_data.csv", header = TRUE)
+
+final.logdat <-
+  ## post-hoc leverage removal
+  clean.dat[-c(40833,24201,60416), ] |> 
+  mutate(
+    age_cat = case_when(
+      age %in% c("[0-10)", "[10-20)", "[20-30)") ~ "[0-30)",
+      age %in% c("[30-40)", "[40-50)", "[50-60)") ~ "[30-60)",
+      .default = "[60-100)"
+      ),
+    diagnosis_group = if_else(
+      diagnosis_group %in% c("Other", "Missing"), 
+      "Other/Missing",
+      diagnosis_group
+      ),
+    discharge_disposition = if_else(
+      discharge_disposition_id == 1, 
+      "Home",
+      "Otherwise"
+      )
+    )
+```
+
+
+## Prepare Predictors
+
+```{r}
+predictors.cat <- c("race", "age_cat", "gender", 
+                     "A1Ctest", "diagnosis_group", "change", "discharge_disposition")
+
+predictors.num <- c("time_in_hospital","num_lab_procedures", "num_medications", 
+                    "number_outpatient","number_emergency", "number_inpatient", 
+                    "number_diagnoses")
+
+## Ensure all categorical predictor variables are factors
+
+final.logdat[predictors.cat] <- lapply(final.logdat[predictors.cat], factor)
+
+final.logdat$A1Ctest <- relevel(final.logdat$A1Ctest, ref = "Yes")
+final.logdat$diagnosis_group <- relevel(final.logdat$diagnosis_group, ref = "Other/Missing")
+
+## Apply sum-coding to categorical predictors
+
+final.logdat[predictors.cat] <- lapply(
+  final.logdat[predictors.cat],
+  function(x) { 
+    s.mat <- contr.sum(nlevels(x))
+    colnames(s.mat) <- levels(x)[-nlevels(x)]
+    contrasts(x) <- s.mat
+    return(x) 
+    }
+  )
+
+
+```
+
+
+## Split Training and Testing Data
+
+```{r}
+set.seed(5400)
+
+train_index <- sample(1:nrow(final.logdat), 0.8 * nrow(final.logdat))
+train_data <- final.logdat[train_index, ]
+test_data  <- final.logdat[-train_index, ]
+```
+
+
+## Binomial Logistic Regression Classifier
+
+### Fit Full Model
+
+```{r}
+form <- reformulate(termlabels = c(predictors.cat, predictors.num),
+                    response = "readmitted_30")
+
+diabetes.full <- glm(form, data = train_data, family = "binomial")
+
+summary(diabetes.full)
+```
+```{r}
+## Employ AIC for model selection method
+
+diabetes.fullAIC <- stepAIC(diabetes.full, 
+                            scope = reformulate(termlabels = c(predictors.cat, predictors.num)), 
+                            direction = "both", k = 2, trace = 0)
+```
+### Check AIC Model
+
+```{r}
+vif(diabetes.fullAIC)
+
+drop1(diabetes.fullAIC, test = "Chisq")
+```
+### Fit Interaction Model
+
+```{r}
+form2 <- reformulate(paste0("(", diabetes.fullAIC$formula[3], ")^2"), "readmitted_30")
+
+diabetes.int <- glm(form2, data = train_data, family = "binomial")
+
+summary(diabetes.int)
+```
+```{r}
+diabetes.intAIC <- stepAIC(diabetes.int, 
+                            scope = list(
+                              lower = reformulate(paste0(diabetes.fullAIC$formula[3])),
+                              upper = reformulate(paste0(diabetes.int$formula[3]))
+                              ), 
+                            direction = "both", k = 2, trace = 0)
+```
+
+## Model Checking
+
+```{r}
+summary(diabetes.intAIC)
+
+#vif(diabetes.intAIC)
+
+drop1(diabetes.intAIC, test = "Chisq")
+```
+
+```{r}
+anova(diabetes.null, diabetes.fullAIC)
+
+anova(diabetes.null, diabetes.intAIC)
+```
+
+```{r}
+partial_residuals(diabetes.fullAIC) |>
+  ggplot(aes(x = .predictor_value, y = .partial_resid)) +
+  geom_point() +
+  geom_smooth() +
+  geom_line(aes(x = .predictor_value, y = .predictor_effect)) +
+  facet_wrap(vars(.predictor_name), scales = "free") +
+  labs(x = "Predictor", y = "Partial residual")
+```
+
+
+```{r}
+partial_residuals(diabetes.intAIC) |>
+  ggplot(aes(x = .predictor_value, y = .partial_resid)) +
+  geom_point() +
+  geom_smooth() +
+  geom_line(aes(x = .predictor_value, y = .predictor_effect)) +
+  facet_wrap(vars(.predictor_name), scales = "free") +
+  labs(x = "Predictor", y = "Partial residual")
+```
+
+## Evaluate Model Predictions
+
+### Performance on Training Data
+
+```{r}
+pred.full.probs <- predict(diabetes.fullAIC, type = "response")
+
+pred.diabetes.full <- if_else(pred.full.probs > 0.5, 1, 0)
+
+
+pred.int.probs <- predict(diabetes.intAIC, type = "response")
+
+pred.diabetes.int <- if_else(pred.int.probs > 0.5, 1, 0)
+```
+
+#### Evaluation of Non-Interaction Model
+
+```{r}
+### Plot ROC-AUC and PRC-AUC to adjust prediction threshold
+
+## ROC-AUC for non-interaction model
+
+roc.full <- roc(factor(train_data$readmitted_30, levels = c("1", "0")), pred.full.probs)
+
+plot(roc.full, col = "blue", main = "ROC Curve", print.auc = TRUE)
+
+abline(a = 0, b = 1, lty = 2, col = "red")
+
+## PR-AUC for non-interaction model
+
+df <- data.frame(
+  truth = factor(train_data$readmitted_30, levels = c("1", "0")),
+  prob = pred.full.probs
+)
+
+pr.coords.full <- pr_curve(df, truth = truth, prob)
+pr.auc.full <- pr_auc(df, truth = truth, prob)
+
+autoplot(pr.coords.full) +
+  labs(title = "Precision-Recall Curve") +
+  theme_minimal()
+```
+```{r}
+### Calibration Curve of Non-Interaction Model
+
+calibration.full <- train_data |>
+     mutate(
+         predicted = pred.full.probs,
+         bin = ntile(predicted, 10)
+     ) |>
+     group_by(bin) |>
+     summarise(
+         mean_predicted = mean(predicted),
+         observed = mean(readmitted_30)
+     )|>
+    mutate(model = "Non-Interaction Model")
+```
+
+
+
+#### Evaluation of Interaction Model
+
+```{r}
+## ROC-AUC for interaction model
+
+roc.int <- roc(factor(train_data$readmitted_30, levels = c("1", "0")), pred.int.probs)
+
+plot(roc.int, col = "blue", main = "ROC Curve", print.auc = TRUE)
+
+abline(a = 0, b = 1, lty = 2, col = "red")
+
+## PR-AUC for interaction model
+
+df2 <- data.frame(
+  truth = factor(train_data$readmitted_30, levels = c("1", "0")),
+  prob = pred.int.probs
+)
+
+pr.coords.int <- pr_curve(df2, truth = truth, prob)
+pr.auc.int <- pr_auc(df2, truth = truth, prob)
+
+autoplot(pr.coords.int) +
+  labs(title = "Precision-Recall Curve") +
+  theme_minimal()
+```
+
+
+```{r}
+### Calibration Curve of Interaction Model
+
+calibration.int <- train_data |>
+     mutate(
+         predicted = pred.int.probs,
+         bin = ntile(predicted, 10)
+     ) |>
+     group_by(bin) |>
+     summarise(
+         mean_predicted = mean(predicted),
+         observed = mean(readmitted_30)
+     ) |>
+    mutate(model = "Interaction Model")
+ 
+```
+
+### Combined Graphs
+
+```{r}
+calibration_both_train <- bind_rows(
+  calibration.full,
+  calibration.int
+)
+
+ggplot(
+  calibration_both_train,
+  aes(
+    x = mean_predicted,
+    y = observed,
+    color = model,
+    group = model
+  )
+) +
+  geom_point(size = 2) +
+  geom_line() +
+  geom_abline(
+    intercept = 0,
+    slope = 1,
+    linetype = "dashed",
+    color = "black"
+  ) +
+  labs(
+    title = "Calibration Plot Comparison - Training Data",
+    x = "Mean Predicted Probability",
+    y = "Observed Readmission Proportion",
+    color = "Model"
+  ) +
+  theme_minimal()
+```
+```{r}
+### Combined ROC-AUC and Precision-Recall Curves
+
+roc_data_train <- bind_rows(
+  data.frame(
+    FPR = 1 - roc.full$specificities,
+    TPR = roc.full$sensitivities,
+    Model = "Non-Interaction Model"
+  ),
+  data.frame(
+    FPR = 1 - roc.int$specificities,
+    TPR = roc.int$sensitivities,
+    Model = "Interaction Model"
+  )
+)
+
+auc.full <- auc(roc.full)
+auc.int <- auc(roc.int)
+
+ggplot(roc_data_train, aes(x = FPR, y = TPR, color = Model)) +
+  geom_line(linewidth = 1) +
+  geom_abline(
+    intercept = 0,
+    slope = 1,
+    linetype = "dashed",
+    color = "black"
+  ) +
+  labs(
+    title = "ROC Curve Comparison",
+    x = "False Positive Rate",
+    y = "True Positive Rate",
+    color = "Model"
+  ) +
+  scale_color_discrete(
+    labels = c(
+      paste0("Non-Interaction Model (AUC = ",
+             round(auc.full, 3), ")"),
+      paste0("Interaction Model (AUC = ",
+             round(auc.int, 3), ")")
+    )
+  ) +
+  coord_equal() +
+  theme_minimal()
+```
+
+
+### Confusion Matrices and Class Imbalance Adjustment
+
+```{r}
+## Confusion Matrix
+
+# Non-interaction model
+
+confusionMatrix(factor(pred.diabetes.full, levels = c("1","0")), 
+                factor(train_data$readmitted_30, levels = c("1", "0")),
+                positive = "1")
+
+# Interaction model
+
+confusionMatrix(factor(pred.diabetes.int, levels = c("1","0")), 
+                factor(train_data$readmitted_30, levels = c("1", "0")),
+                positive = "1")
+
+# Adjust classifier threshold down to account for imbalance (increase Sensitivity)
+
+pred.diabetes.full <- if_else(pred.full.probs > 0.15, 1, 0)
+
+pred.diabetes.int <- if_else(pred.int.probs > 0.15, 1, 0)
+
+
+# Non-interaction model
+
+confusionMatrix(factor(pred.diabetes.full, levels = c("1","0")), 
+                factor(train_data$readmitted_30, levels = c("1", "0")),
+                positive = "1")
+
+# Interaction model
+
+confusionMatrix(factor(pred.diabetes.int, levels = c("1","0")), 
+                factor(train_data$readmitted_30, levels = c("1", "0")),
+                positive = "1")
+```
+
+
+### Performance on Test Data Using Adjusted Threshold
+
+```{r}
+pred.full.testprobs <- predict(diabetes.fullAIC, newdata = test_data, type = "response")
+
+pred.full.test <- if_else(pred.full.testprobs > 0.15, 1, 0)
+
+
+pred.int.testprobs <- predict(diabetes.intAIC, newdata = test_data, type = "response")
+
+pred.int.test <- if_else(pred.int.testprobs > 0.15, 1, 0)
+```
+
+
+
+```{r}
+### Plot ROC-AUC and PRC-AUC 
+
+## ROC-AUC for non-interaction model
+
+roc.full.test <- roc(factor(test_data$readmitted_30, levels = c("1", "0")), pred.full.testprobs)
+
+plot(roc.full.test, col = "blue", main = "ROC Curve", print.auc = TRUE)
+
+abline(a = 0, b = 1, lty = 2, col = "red")
+
+## PR-AUC for non-interaction model
+
+df3 <- data.frame(
+  truth = factor(test_data$readmitted_30, levels = c("1", "0")),
+  prob = pred.full.testprobs
+)
+
+pr.coords.fulltest <- pr_curve(df3, truth = truth, prob)
+pr.auc.fulltest <- pr_auc(df3, truth = truth, prob)
+
+autoplot(pr.coords.fulltest) +
+  labs(title = "Precision-Recall Curve") +
+  theme_minimal()
+```
+
+
+```{r}
+## ROC-AUC for interaction model
+
+roc.int.test <- roc(factor(test_data$readmitted_30, levels = c("1", "0")), pred.int.testprobs)
+
+plot(roc.int.test, col = "blue", main = "ROC Curve", print.auc = TRUE)
+
+abline(a = 0, b = 1, lty = 2, col = "red")
+
+## PR-AUC for interaction model
+
+df4 <- data.frame(
+  truth = factor(test_data$readmitted_30, levels = c("1", "0")),
+  prob = pred.int.testprobs
+)
+
+pr.coords.inttest <- pr_curve(df4, truth = truth, prob)
+pr.auc.inttest <- pr_auc(df4, truth = truth, prob)
+
+autoplot(pr.coords.inttest) +
+  labs(title = "Precision-Recall Curve") +
+  theme_minimal()
+```
+
+
+
+```{r}
+# Non-interaction model
+
+confusionMatrix(factor(pred.full.test, levels = c("1","0")), 
+                factor(test_data$readmitted_30, levels = c("1", "0")),
+                positive = "1")
+
+# Interaction model
+
+confusionMatrix(factor(pred.int.test, levels = c("1","0")), 
+                factor(test_data$readmitted_30, levels = c("1", "0")),
+                positive = "1")
+```
+
+```{r}
+### Calibration Curve of Non-Interaction Model
+
+calibration.fulltest <- test_data |>
+     mutate(
+         predicted = pred.full.testprobs,
+         bin = ntile(predicted, 10)
+     ) |>
+     group_by(bin) |>
+     summarise(
+         mean_predicted = mean(predicted),
+         observed = mean(readmitted_30)
+     )|>
+    mutate(model = "Non-Interaction Model")
+```
+
+
+```{r}
+### Calibration Curve of Interaction Model
+
+calibration.inttest <- test_data |>
+     mutate(
+         predicted = pred.int.testprobs,
+         bin = ntile(predicted, 10)
+     ) |>
+     group_by(bin) |>
+     summarise(
+         mean_predicted = mean(predicted),
+         observed = mean(readmitted_30)
+     ) |>
+    mutate(model = "Interaction Model")
+```
+
+
+```{r}
+calibration_both <- bind_rows(
+  calibration.fulltest,
+  calibration.inttest
+)
+
+ggplot(
+  calibration_both,
+  aes(
+    x = mean_predicted,
+    y = observed,
+    color = model,
+    group = model
+  )
+) +
+  geom_point(size = 2) +
+  geom_line() +
+  geom_abline(
+    intercept = 0,
+    slope = 1,
+    linetype = "dashed",
+    color = "black"
+  ) +
+  labs(
+    title = "Calibration Plot Comparison - Test Data",
+    x = "Mean Predicted Probability",
+    y = "Observed Readmission Proportion",
+    color = "Model"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+### Combined ROC-AUC and Precision-Recall Curves
+
+roc_data_test <- bind_rows(
+  data.frame(
+    FPR = 1 - roc.full.test$specificities,
+    TPR = roc.full.test$sensitivities,
+    Model = "Non-Interaction Model"
+  ),
+  data.frame(
+    FPR = 1 - roc.int.test$specificities,
+    TPR = roc.int.test$sensitivities,
+    Model = "Interaction Model"
+  )
+)
+
+auc.full.test <- auc(roc.full.test)
+auc.int.test <- auc(roc.int.test)
+
+ggplot(roc_data_test, aes(x = FPR, y = TPR, color = Model)) +
+  geom_line(linewidth = 1) +
+  geom_abline(
+    intercept = 0,
+    slope = 1,
+    linetype = "dashed",
+    color = "black"
+  ) +
+  labs(
+    title = "ROC Curve Comparison",
+    x = "False Positive Rate",
+    y = "True Positive Rate",
+    color = "Model"
+  ) +
+  scale_color_discrete(
+    labels = c(
+      paste0("Non-Interaction Model (AUC = ",
+             round(auc.full.test, 3), ")"),
+      paste0("Interaction Model (AUC = ",
+             round(auc.int.test, 3), ")")
+    )
+  ) +
+  coord_equal() +
+  theme_minimal()
+```
