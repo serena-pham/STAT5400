@@ -1,0 +1,362 @@
+---
+title: "classification Models"
+date: "`r Sys.Date()`"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(tidyverse)
+library(MASS) 
+library(caret)
+library(pROC)
+library(yardstick)
+library(ranger)
+library(gbm)
+library(glmnet)
+library(rpart)
+# install.packages(c("ranger", "xgboost", "glmnet", "gbm"))
+```
+
+## Load Data
+
+```{r}
+clean.dat <- read.csv("clean_diabetic_data.csv", header = TRUE)
+
+final.logdat <-
+  ## post-hoc leverage removal
+  clean.dat[-c(40833,24201,60416), ] |> 
+  mutate(
+    age_cat = case_when(
+      age %in% c("[0-10)", "[10-20)", "[20-30)") ~ "[0-30)",
+      age %in% c("[30-40)", "[40-50)", "[50-60)") ~ "[30-60)",
+      .default = "[60-100)"
+      ),
+    diagnosis_group = if_else(
+      diagnosis_group %in% c("Other", "Missing"), 
+      "Other/Missing",
+      diagnosis_group
+      ),
+    discharge_disposition = if_else(
+      discharge_disposition_id == 1, 
+      "Home",
+      "Otherwise"
+      ),
+    A1Ctest = if_else(A1Cresult == "None", "No", "Yes")
+    )
+```
+
+## Predictors
+
+```{r}
+predictors.cat <- c("race", "age_cat", "gender",
+                    "A1Ctest", "diagnosis_group", "change", "discharge_disposition")
+
+predictors.num <- c("time_in_hospital","num_lab_procedures", "num_medications",
+                    "number_outpatient","number_emergency", "number_inpatient",
+                    "number_diagnoses")
+
+## Ensure all categorical predictor variables are factors
+final.logdat[predictors.cat] <- lapply(final.logdat[predictors.cat], factor)
+
+final.logdat$A1Ctest <- relevel(final.logdat$A1Ctest, ref = "Yes")
+final.logdat$diagnosis_group <- relevel(final.logdat$diagnosis_group, ref = "Other/Missing")
+
+## Apply sum-coding to categorical predictors (used by the logistic models only)
+final.logdat[predictors.cat] <- lapply(
+  final.logdat[predictors.cat],
+  function(x) {
+    s.mat <- contr.sum(nlevels(x))
+    colnames(s.mat) <- levels(x)[-nlevels(x)]
+    contrasts(x) <- s.mat
+    return(x)
+    }
+  )
+
+```
+
+## Split Training and Testing Data
+
+```{r}
+set.seed(5400)
+
+train_index <- sample(1:nrow(final.logdat), 0.8 * nrow(final.logdat))
+train_data <- final.logdat[train_index, ]
+test_data  <- final.logdat[-train_index, ]
+```
+
+## Logistic Regression (Baseline)
+
+```{r}
+
+if (file.exists("baseline_models.rds")) {
+  b <- readRDS("baseline_models.rds")
+  diabetes.fullAIC <- b$fullAIC
+  diabetes.intAIC  <- b$intAIC
+} else {
+  form <- reformulate(termlabels = c(predictors.cat, predictors.num),
+                      response = "readmitted_30")
+  diabetes.full <- glm(form, data = train_data, family = "binomial")
+
+  diabetes.fullAIC <- stepAIC(diabetes.full,
+                              scope = reformulate(termlabels = c(predictors.cat, predictors.num)),
+                              direction = "both", k = 2, trace = 0)
+
+  form2 <- reformulate(paste0("(", diabetes.fullAIC$formula[3], ")^2"), "readmitted_30")
+  diabetes.int <- glm(form2, data = train_data, family = "binomial")
+
+  diabetes.intAIC <- stepAIC(diabetes.int,
+                             scope = list(
+                               lower = reformulate(paste0(diabetes.fullAIC$formula[3])),
+                               upper = reformulate(paste0(diabetes.int$formula[3]))
+                               ),
+                             direction = "both", k = 2, trace = 0)
+
+  saveRDS(list(fullAIC = diabetes.fullAIC, intAIC = diabetes.intAIC),
+          "baseline_models.rds")
+}
+
+formula(diabetes.fullAIC)
+formula(diabetes.intAIC)
+```
+
+
+# Build Modeling Data for Classification
+
+```{r}
+train_cls <- train_data[, c(predictors.cat, predictors.num, "readmitted_30")]
+test_cls  <- test_data[,  c(predictors.cat, predictors.num, "readmitted_30")]
+
+for (v in predictors.cat) {
+  lv <- levels(train_data[[v]])
+  train_cls[[v]] <- factor(as.character(train_data[[v]]), levels = lv)  # no sum-coding
+  test_cls[[v]]  <- factor(as.character(test_data[[v]]),  levels = lv)
+}
+
+# caret requires outcome with valid level names; "Yes" = readmitted
+train_cls$y <- factor(train_cls$readmitted_30, levels = c(0, 1), labels = c("No", "Yes"))
+test_cls$y  <- factor(test_cls$readmitted_30,  levels = c(0, 1), labels = c("No", "Yes"))
+train_cls$readmitted_30 <- NULL
+test_cls$readmitted_30  <- NULL
+
+table(train_cls$y)
+table(test_cls$y)           
+```
+
+### Fitting Classification Models 
+
+## Balancing Data using 5-fold CV
+
+```{r}
+ctrl <- trainControl(method = "cv", number = 5,
+                     classProbs = TRUE,
+                     summaryFunction = twoClassSummary,
+                     sampling = "down")
+
+fit_or_load <- function(file, expr) {
+  if (file.exists(file)) return(readRDS(file))
+  fit <- expr
+  saveRDS(fit, file)
+  fit
+}          
+```
+
+## Fit Decision Tree, Lasso Logistic Regression, Random Forest, and Gradient Boosting Models
+
+```{r}
+fit_tree <- fit_or_load("fit_tree.rds", {
+  set.seed(5400)
+  train(y ~ ., train_cls, method = "rpart", trControl = ctrl,
+        metric = "ROC", tuneLength = 5)
+})
+
+fit_lasso <- fit_or_load("fit_lasso.rds", {
+  set.seed(5400)
+  train(y ~ ., train_cls, method = "glmnet", trControl = ctrl,
+        metric = "ROC", tuneLength = 5)
+})
+
+fit_rf <- fit_or_load("fit_rf.rds", {
+  set.seed(5400)
+  train(y ~ ., train_cls, method = "ranger", trControl = ctrl, metric = "ROC",
+        tuneGrid = expand.grid(mtry = 4, splitrule = "gini", min.node.size = 20),
+        num.trees = 200, importance = "impurity")
+})
+
+fit_gbm <- fit_or_load("fit_gbm.rds", {
+  set.seed(5400)
+  suppressWarnings(
+    train(y ~ ., train_cls, method = "gbm", trControl = ctrl, metric = "ROC",
+          tuneGrid = expand.grid(n.trees = 150, interaction.depth = 3,
+                                 shrinkage = 0.1, n.minobsinnode = 20),
+          verbose = FALSE)
+  )
+})
+```
+
+```{r}
+summary(resamples(list("Decision Tree" = fit_tree, "Lasso Logistic" = fit_lasso,
+                       "Random Forest" = fit_rf, "Gradient Boosting" = fit_gbm)))
+```
+
+
+## Test Set Predictions
+
+```{r}
+prevalence <- mean(train_cls$y == "Yes")
+
+correct <- function(p) p * prevalence / (p * prevalence + (1 - p) * (1 - prevalence))
+cls_prob <- function(fit) correct(predict(fit, test_cls, type = "prob")[, "Yes"])
+
+prob <- data.frame(
+ # "Logistic (AIC)"         = predict(diabetes.fullAIC, newdata = test_data, type = "response"),
+#   "Logistic (Interaction)" = predict(diabetes.intAIC,  newdata = test_data, type = "response"),
+  "Decision Tree"          = cls_prob(fit_tree),
+  "Lasso Logistic"         = cls_prob(fit_lasso),
+  "Random Forest"          = cls_prob(fit_rf),
+  "Gradient Boosting"      = cls_prob(fit_gbm),
+  check.names = FALSE
+)
+
+truth <- test_cls$y   
+
+```
+
+# ROC curve
+
+```{r}
+rocs <- lapply(prob, function(p) roc(truth, p, levels = c("No", "Yes"),
+                                     direction = "<", quiet = TRUE))
+aucs <- sapply(rocs, function(r) as.numeric(auc(r)))
+
+roc_data_test <- bind_rows(lapply(names(rocs), function(m)
+  data.frame(FPR = 1 - rocs[[m]]$specificities,
+             TPR = rocs[[m]]$sensitivities,
+             Model = m)))
+
+roc_data_test$Model <- factor(roc_data_test$Model, levels = names(rocs),
+                              labels = paste0(names(rocs), " (AUC = ", round(aucs, 3), ")"))
+
+ggplot(roc_data_test, aes(x = FPR, y = TPR, color = Model)) +
+  geom_line(linewidth = 1) +
+  geom_abline(
+    intercept = 0,
+    slope = 1,
+    linetype = "dashed",
+    color = "black"
+  ) +
+  labs(
+    title = "ROC Curve Comparison - Test Data",
+    x = "False Positive Rate",
+    y = "True Positive Rate",
+    color = "Model"
+  ) +
+  coord_equal() +
+  theme_minimal()
+```
+
+## Precision-recall curve
+
+```{r}
+pr_long <- bind_rows(lapply(names(prob), function(m)
+  data.frame(model = m,
+             truth = factor(truth, levels = c("Yes", "No")),   # event first, as in yardstick
+             prob  = prob[[m]])))
+pr_long$model <- factor(pr_long$model, levels = names(prob))
+
+pr_coords <- pr_long |> group_by(model) |> pr_curve(truth, prob)
+
+autoplot(pr_coords) +
+  labs(title = "Precision-Recall Curve Comparison - Test Data") +
+  theme_minimal()
+
+pr_aucs <- pr_long |> group_by(model) |> pr_auc(truth, prob)
+pr_aucs
+```
+
+## Calibration Plot
+
+```{r}
+y01 <- as.numeric(truth == "Yes")
+
+calibration_all <- bind_rows(lapply(names(prob), function(m)
+  data.frame(predicted = prob[[m]], readmitted_30 = y01) |>
+    mutate(bin = ntile(predicted, 10)) |>
+    group_by(bin) |>
+    summarise(
+      mean_predicted = mean(predicted),
+      observed = mean(readmitted_30)
+    ) |>
+    mutate(model = m)))
+
+ggplot(
+  calibration_all,
+  aes(
+    x = mean_predicted,
+    y = observed,
+    color = model,
+    group = model
+  )
+) +
+  geom_point(size = 2) +
+  geom_line() +
+  geom_abline(
+    intercept = 0,
+    slope = 1,
+    linetype = "dashed",
+    color = "black"
+  ) +
+  labs(
+    title = "Calibration Plot Comparison - Test Data",
+    x = "Mean Predicted Probability",
+    y = "Observed Readmission Proportion",
+    color = "Model"
+  ) +
+  theme_minimal()
+```
+
+## Confusion matrix (using adjusted threshold)
+
+```{r}
+threshold <- 0.15
+
+summarize_model <- function(p, cut = threshold) {
+  pred <- factor(ifelse(p > cut, "Yes", "No"), levels = c("Yes", "No"))
+  ref  <- factor(truth, levels = c("Yes", "No"))
+  cm   <- caret::confusionMatrix(pred, ref, positive = "Yes")
+  c(TP = unname(cm$table["Yes", "Yes"]), FP = unname(cm$table["Yes", "No"]),
+    FN = unname(cm$table["No", "Yes"]),  TN = unname(cm$table["No", "No"]),
+    Sensitivity = unname(cm$byClass["Sensitivity"]),
+    Specificity = unname(cm$byClass["Specificity"]),
+    Precision   = unname(cm$byClass["Pos Pred Value"]),
+    F1          = unname(cm$byClass["F1"]),
+    Accuracy    = unname(cm$overall["Accuracy"]))
+}
+
+conf_tab <- t(sapply(prob, summarize_model))
+knitr::kable(round(conf_tab, 3), caption = "Test set, threshold = 0.15")
+```
+
+
+
+```{r}
+summary_tab <- data.frame(
+  Model       = names(prob),
+  AUC         = round(aucs, 3),
+  PR_AUC      = round(pr_aucs$.estimate[match(names(prob), pr_aucs$model)], 3),
+  Sensitivity = round(conf_tab[, "Sensitivity"], 3),
+  Specificity = round(conf_tab[, "Specificity"], 3),
+  Precision   = round(conf_tab[, "Precision"], 3),
+  F1          = round(conf_tab[, "F1"], 3),
+  row.names   = NULL
+)
+knitr::kable(summary_tab, caption = "Test-set performance of all models")
+```
+
+## Variable Importance for Tree-Based Models
+
+```{r}
+plot(varImp(fit_rf),  main = "Random Forest: Variable Importance")
+plot(varImp(fit_gbm), main = "Gradient Boosting: Variable Importance")
+```
+

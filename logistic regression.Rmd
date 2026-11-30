@@ -40,7 +40,8 @@ final.logdat <-
       discharge_disposition_id == 1, 
       "Home",
       "Otherwise"
-      )
+      ),
+    A1Ctest = if_else(A1Cresult == "None", "No", "Yes")
     )
 ```
 
@@ -73,7 +74,6 @@ final.logdat[predictors.cat] <- lapply(
     return(x) 
     }
   )
-
 
 ```
 
@@ -108,6 +108,7 @@ diabetes.fullAIC <- stepAIC(diabetes.full,
                             scope = reformulate(termlabels = c(predictors.cat, predictors.num)), 
                             direction = "both", k = 2, trace = 0)
 ```
+
 ### Check AIC Model
 
 ```{r}
@@ -124,6 +125,7 @@ diabetes.int <- glm(form2, data = train_data, family = "binomial")
 
 summary(diabetes.int)
 ```
+
 ```{r}
 diabetes.intAIC <- stepAIC(diabetes.int, 
                             scope = list(
@@ -170,7 +172,14 @@ partial_residuals(diabetes.intAIC) |>
   labs(x = "Predictor", y = "Partial residual")
 ```
 
-## Evaluate Model Predictions
+
+
+```{r}
+### Plot ROC-AUC and PRC-AUC 
+
+## ROC-AUC for non-interaction model
+
+roc.full.test## Evaluate Model Predictions
 
 ### Performance on Training Data
 
