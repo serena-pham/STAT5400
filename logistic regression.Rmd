@@ -144,6 +144,8 @@ drop1(diabetes.intAIC, test = "Chisq")
 ```
 
 ```{r}
+diabetes.null <- glm(readmitted_30 ~ 1, data = train_data, family = "binomial")
+
 anova(diabetes.null, diabetes.fullAIC)
 
 anova(diabetes.null, diabetes.intAIC)
@@ -390,18 +392,67 @@ confusionMatrix(factor(pred.diabetes.int, levels = c("1","0")),
                 positive = "1")
 ```
 
+#### F1 Tuning
+
+```{r}
+thresholds <- seq(0.05, 0.95, by = 0.01)
+
+f1_search <- function(model, thresholds, actual) {
+  
+  predicted_probabilities <- predict(model, type = "response")
+  
+  f1 <- rep(NA, length(thresholds))
+  
+  for (t in 1:length(thresholds)) {
+    
+  predictions <- ifelse(
+    predicted_probabilities >= thresholds[t], 1, 0
+  )
+
+  # Calculate F1
+  TP <- sum(predictions == 1 & actual == 1)
+  FP <- sum(predictions == 1 & actual == 0)
+  FN <- sum(predictions == 0 & actual == 1)
+
+  precision <- TP / (TP + FP)
+  recall <- TP / (TP + FN)
+
+  f1[t] <- 2 * precision * recall / (precision + recall)
+  }
+  
+  remv <- range(f1, na.rm = TRUE)
+  
+  best_threshold <- thresholds[which.max(f1)]
+  best_f1 <- max(f1, na.rm = TRUE)
+  
+  return(cbind(best_threshold, best_f1))
+}
+```
+
+
+```{r}
+full.AIC.thresh <- f1_search(diabetes.fullAIC, thresholds = thresholds, 
+                             actual = train_data$readmitted_30)
+
+int.AIC.thresh <- f1_search(diabetes.intAIC, thresholds = thresholds,
+                            actual = train_data$readmitted_30)
+```
+
 
 ### Performance on Test Data Using Adjusted Threshold
 
 ```{r}
+## for best threshold of 0.1 on the non-interaction model
+
 pred.full.testprobs <- predict(diabetes.fullAIC, newdata = test_data, type = "response")
 
-pred.full.test <- if_else(pred.full.testprobs > 0.15, 1, 0)
+pred.full.test <- if_else(pred.full.testprobs >= full.AIC.thresh[1], 1, 0)
 
+## for best threshold of 0.1 on the interaction model
 
 pred.int.testprobs <- predict(diabetes.intAIC, newdata = test_data, type = "response")
 
-pred.int.test <- if_else(pred.int.testprobs > 0.15, 1, 0)
+pred.int.test <- if_else(pred.int.testprobs >= int.AIC.thresh[1], 1, 0)
 ```
 
 
@@ -462,15 +513,21 @@ autoplot(pr.coords.inttest) +
 ```{r}
 # Non-interaction model
 
-confusionMatrix(factor(pred.full.test, levels = c("1","0")), 
+cm_full <- confusionMatrix(factor(pred.full.test, levels = c("1","0")), 
                 factor(test_data$readmitted_30, levels = c("1", "0")),
                 positive = "1")
+
+cm_full$byClass
+cm_full
 
 # Interaction model
 
-confusionMatrix(factor(pred.int.test, levels = c("1","0")), 
+cm_int <- confusionMatrix(factor(pred.int.test, levels = c("1","0")), 
                 factor(test_data$readmitted_30, levels = c("1", "0")),
                 positive = "1")
+
+cm_int$byClass
+cm_int
 ```
 
 ```{r}
