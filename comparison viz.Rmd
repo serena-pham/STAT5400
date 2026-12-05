@@ -1,0 +1,31 @@
+---
+title: "Comparison Metrics"
+date: "`r Sys.Date()`"
+output: pdf_document
+---
+
+```{r}
+library(ggplot2)
+library(tidyverse)
+```
+
+```{r}
+df_comp <- data.frame(Model = c("Decision Tree", "Random Forest",
+                                "Gradient Boosting", "LASSO Logistic",
+                                "Non-Interaction Logistic",
+                                "Interaction Logistic"),
+                      F1_Score = c(0.2079, 0.2092, 0.2159, 0.2115, 0.2040,
+                                     0.1946))
+
+df_comp |> 
+  ggplot(aes(x = reorder(Model, F1_Score),
+             y = F1_Score, fill = Model)) +
+  geom_col(width = 0.7) +
+  coord_flip(ylim = c(0.10, 0.20)) +
+  labs(x = NULL, y = "F1 Score",
+       title = "Comparison of Model F1 Scores") +
+  theme_minimal() +
+  theme(legend.position = "none")
+```
+
+

@@ -24,7 +24,7 @@ clean.dat <- read.csv("clean_diabetic_data.csv", header = TRUE)
 
 final.logdat <-
   ## post-hoc leverage removal
-  clean.dat[-c(40833,24201,60416), ] |> 
+  clean.dat |> 
   mutate(
     age_cat = case_when(
       age %in% c("[0-10)", "[10-20)", "[20-30)") ~ "[0-30)",
@@ -111,6 +111,8 @@ diabetes.fullAIC <- stepAIC(diabetes.full,
 ### Check AIC Model
 
 ```{r}
+summary(diabetes.fullAIC)
+
 vif(diabetes.fullAIC)
 
 drop1(diabetes.fullAIC, test = "Chisq")
