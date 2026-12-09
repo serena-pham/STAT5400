@@ -1,0 +1,683 @@
+---
+title: "classification Models"
+date: "`r Sys.Date()`"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(rpart)
+library(ranger)
+library(tidyverse)
+library(MASS) 
+library(caret)
+library(pROC)
+library(yardstick)
+
+library(gbm)
+library(glmnet)
+# install.packages(c("ranger", "glmnet", "gbm"))
+```
+
+## Load Data
+
+```{r}
+clean.dat <- read.csv("clean_diabetic_data.csv", header = TRUE)
+
+final.classdat <-
+  clean.dat |> 
+  mutate(
+    age_cat = case_when(
+      age %in% c("[0-10)", "[10-20)", "[20-30)") ~ "[0-30)",
+      age %in% c("[30-40)", "[40-50)", "[50-60)") ~ "[30-60)",
+      .default = "[60-100)"
+      ),
+    diagnosis_group = if_else(
+      diagnosis_group %in% c("Other", "Missing"), 
+      "Other/Missing",
+      diagnosis_group
+      ),
+    discharge_disposition = if_else(
+      discharge_disposition_id == 1, 
+      "Home",
+      "Otherwise"
+      ),
+  # Mutate to create "top_10_specialty" variable that keeps the top 10 medical
+  # specialties and groups the rest as "Other"
+    top_10_specialty = as.character(
+      forcats::fct_lump_n(factor(medical_specialty), n = 10, other_level = "Other")
+    )
+    )
+```
+
+## Predictors
+
+```{r}
+
+# excluded "examide", "citoglipton", and "glimepiride.pioglitazone", as categorical predictors because they each only have 1 value ("No")
+# excluded "metformin.pioglitazone"... 69,972 observations have "No"
+# excluded "glipizide.metformin"... 69,966 observations have "No" 
+# excldued ""metformin.rosiglitazone" "69,971" observations have "No"
+# used A1Cresult instead of A1ctest
+# 35 predictors, (27 categorical, 8 numerical)-
+
+predictors.cat <- c("race", "age_cat", "gender", "max_glu_serum", "A1Cresult", "diagnosis_group", 
+                    "discharge_disposition", "metformin", "repaglinide", "nateglinide", 
+                    "chlorpropamide", "glimepiride", "acetohexamide", "glipizide", "glyburide", 
+                    "tolbutamide", "pioglitazone", "rosiglitazone", "acarbose", "miglitol", "troglitazone", 
+                    "tolazamide", "insulin", "glyburide.metformin", "change", "diabetesMed", "top_10_specialty")
+
+predictors.num <- c("time_in_hospital","num_lab_procedures", "num_procedures", "num_medications",
+                    "number_outpatient","number_emergency", "number_inpatient",
+                    "number_diagnoses")
+
+final.classdat$readmitted_30 <- factor(final.classdat$readmitted_30,
+                                       levels = c(1, 0), labels = c("Yes", "No"))
+
+## Ensure all categorical predictor variables are factors
+final.classdat[predictors.cat] <- lapply(final.classdat[predictors.cat], factor)
+```
+
+## Stratified CV 
+
+```{r}
+set.seed(5400)
+
+# stratified by readmission status
+folds <- createFolds(final.classdat$readmitted_30, k = 5, returnTrain = TRUE)   
+
+ctrl <- trainControl(method = "cv", number = 5, index = folds,
+                     classProbs = TRUE, summaryFunction = twoClassSummary,
+                     savePredictions = "final")
+```
+
+
+# Fit Decision Tree
+
+```{r}
+form <- reformulate(termlabels = c(predictors.cat, predictors.num),
+                    response = "readmitted_30")
+
+set.seed(5400)
+fit_tree <- train(form, data = final.classdat,
+                  method = "rpart", trControl = ctrl,
+                  metric = "ROC", tuneLength = 5)         
+```
+
+
+# Extract Predictions
+
+```{r}
+# one row per patient, from the fold where they were left out
+tree_predictions <- fit_tree$pred
+
+# order by original row index
+tree_predictions <- tree_predictions[order(tree_predictions$rowIndex), ]
+
+# actual readmission status
+tree_truth <- factor(tree_predictions$obs, levels = c("Yes", "No"))
+
+# predicted probabilities of 30-day readmission
+tree_pred_probs <- tree_predictions$Yes
+
+head(tree_predictions)
+```
+
+## Finding optimal threshold cutoff for Decision Tree confusion matrix
+
+```{r, warning = FALSE}
+# cutoff tests
+thresholds <- seq(0.05, 0.95, by = 0.01)
+
+tree_f1_scores <- sapply(thresholds, function(t) {
+  
+  pred <- factor(
+    ifelse(tree_pred_probs >= t, "Yes", "No"),
+    levels = c("Yes", "No")
+  )
+   f_meas_vec(
+    truth = tree_predictions$obs,
+    estimate = pred,
+    event_level = "first"
+  )
+   
+  tp <- sum(pred == "Yes" & tree_truth == "Yes")
+  fp <- sum(pred == "Yes" & tree_truth == "No")
+  fn <- sum(pred == "No"  & tree_truth == "Yes")
+  2 * tp / (2 * tp + fp + fn)
+  
+})
+
+tree_best_threshold <- thresholds[which.max(tree_f1_scores)]
+tree_best_f1 <- max(tree_f1_scores)
+
+tree_best_threshold # 0.07
+tree_best_f1 # 0.2079
+```
+
+## Confusion Matrix for Decision Tree
+
+```{r}
+# classify observations using the optimal threshold
+tree_predictions$pred_optimal <- factor(
+  ifelse(tree_pred_probs >= tree_best_threshold, "Yes", "No"),
+  levels = c("Yes", "No")
+)
+
+# Generate confusion matrix
+tree_cm <- confusionMatrix(
+  data = tree_predictions$pred_optimal,
+  reference = tree_truth,
+  positive = "Yes"
+)
+
+tree_cm
+```
+
+
+# Fit Random Forest
+
+```{r}
+set.seed(5400)
+
+# determine candidate mtry value (num features per split) by taking sqrt p
+
+# predictor
+x <- model.matrix(form, data = final.classdat)[, -1]
+
+# number of predictor features
+p <- ncol(x)
+
+# default mtry
+default_mtry <- floor(sqrt(p))
+
+default_mtry
+
+mtry_values <- default_mtry * c(0.5, 1, 2)
+
+
+
+# fit model based on mtry values
+fit_rf <- train(
+  form,
+  data = final.classdat,
+  method = "ranger",
+  trControl = ctrl,
+  metric = "ROC",
+  tuneGrid = expand.grid(
+    mtry = mtry_values,
+    splitrule = "gini",
+    min.node.size = c(10, 20)
+  ),
+  num.trees = 200,
+  preProcess = "zv",
+  importance = "impurity"
+)
+```
+
+
+# Extract Predictions
+
+```{r}
+# one row per patient, from the fold where they were left out
+rf_predictions <- fit_rf$pred
+
+# order by original row index
+rf_predictions <- rf_predictions[order(rf_predictions$rowIndex), ]
+
+# actual readmission status
+rf_truth <- factor(rf_predictions$obs, levels = c("Yes", "No"))
+
+# predicted probabilities of 30-day readmission
+rf_pred_probs <- rf_predictions$Yes
+
+head(rf_predictions)
+
+```
+
+## Finding threshold cutoff for confusion matrix
+
+```{r}
+
+# Calculate F1-score at each threshold
+rf_f1_scores <- sapply(thresholds, function(t) {
+
+  pred <- factor(
+    ifelse(rf_pred_probs >= t, "Yes", "No"),
+    levels = c("Yes", "No")
+  )
+
+  tp <- sum(pred == "Yes" & rf_truth == "Yes")
+  fp <- sum(pred == "Yes" & rf_truth == "No")
+  fn <- sum(pred == "No"  & rf_truth == "Yes")
+
+  2 * tp / (2 * tp + fp + fn)
+})
+
+# Identify threshold that maximizes F1
+rf_best_threshold <- thresholds[which.max(rf_f1_scores)]
+rf_best_f1 <- max(rf_f1_scores)
+
+rf_best_threshold # 0.11
+rf_best_f1
+```
+
+## Confusion Matrix for Random Forest
+
+```{r}
+# Classify observations using the optimal threshold
+rf_predictions$pred_optimal <- factor(
+  ifelse(rf_pred_probs >= rf_best_threshold, "Yes", "No"),
+  levels = c("Yes", "No")
+)
+
+# Generate confusion matrix
+rf_cm <- confusionMatrix(
+  data = rf_predictions$pred_optimal,
+  reference = rf_truth,
+  positive = "Yes"
+)
+
+rf_cm
+```
+
+
+
+# LASSO
+
+```{r}
+set.seed(5400)
+
+
+set.seed(5400)
+
+fit_lasso <- train(
+  form,
+  data = final.classdat,
+  method = "glmnet",
+  trControl = ctrl,
+  metric = "ROC",
+  tuneGrid = expand.grid(
+    alpha = 1,
+    lambda = 10^seq(-5, 0, length.out = 50)
+  ),
+  family = "binomial",
+  preProcess = c("center", "scale")
+)
+
+fit_lasso
+```
+
+```{r}
+# One prediction per observation from its held-out fold
+lasso_predictions <- fit_lasso$pred
+
+# Order by original row index
+lasso_predictions <- lasso_predictions[
+  order(lasso_predictions$rowIndex), ]
+
+# Actual readmission status
+lasso_truth <- factor(
+  lasso_predictions$obs,
+  levels = c("Yes", "No")
+)
+
+# Predicted probabilities of 30-day readmission
+lasso_pred_probs <- lasso_predictions$Yes
+
+head(lasso_predictions)
+```
+
+## Finding threshold cutoff for confusion matrix
+
+```{r}
+# Candidate classification thresholds
+thresholds <- seq(0.05, 0.95, by = 0.01)
+
+# Calculate F1-score at each threshold
+lasso_f1_scores <- sapply(thresholds, function(t) {
+
+  pred <- factor(
+    ifelse(lasso_pred_probs >= t, "Yes", "No"),
+    levels = c("Yes", "No")
+  )
+
+  tp <- sum(pred == "Yes" & lasso_truth == "Yes")
+  fp <- sum(pred == "Yes" & lasso_truth == "No")
+  fn <- sum(pred == "No"  & lasso_truth == "Yes")
+
+  2 * tp / (2 * tp + fp + fn)
+})
+
+# Identify threshold that maximizes F1
+lasso_best_threshold <- thresholds[which.max(lasso_f1_scores)]
+lasso_best_f1 <- max(lasso_f1_scores)
+
+lasso_best_threshold # 0.09
+lasso_best_f1
+```
+
+## Confusion Matrix for Lasso
+
+```{r}
+# Classify observations using the optimal threshold
+lasso_predictions$pred_optimal <- factor(
+  ifelse(lasso_pred_probs >= lasso_best_threshold, "Yes", "No"),
+  levels = c("Yes", "No")
+)
+
+# Generate confusion matrix
+lasso_cm <- confusionMatrix(
+  data = lasso_predictions$pred_optimal,
+  reference = lasso_truth,
+  positive = "Yes"
+)
+
+lasso_cm
+```
+
+
+```{r}
+lasso_coef_df <- data.frame(
+  Predictor = rownames(lasso_coef),
+  Coefficient = as.numeric(lasso_coef)
+)
+
+lasso_selected <- lasso_coef_df |>
+  filter(Coefficient != 0, Predictor != "(Intercept)")
+
+lasso_selected
+
+nrow(lasso_selected)
+```
+
+
+
+## Fit gradient boost model
+
+```{r}
+set.seed(5400)
+
+fit_gbm <- train(
+  form,
+  data = final.classdat,
+  method = "gbm",
+  trControl = ctrl,
+  metric = "ROC",
+  tuneGrid = expand.grid(
+    n.trees = c(100, 250, 500),
+    interaction.depth = c(1, 3, 5),
+    shrinkage = 0.1,
+    n.minobsinnode = 20
+  ),
+  verbose = FALSE
+)
+
+fit_gbm
+```
+
+## Extract predictions
+```{r}
+# One prediction per observation from its held-out fold
+gbm_predictions <- fit_gbm$pred
+
+# Order by original row index
+gbm_predictions <- gbm_predictions[
+  order(gbm_predictions$rowIndex), ]
+
+# Actual readmission status
+gbm_truth <- factor(
+  gbm_predictions$obs,
+  levels = c("Yes", "No")
+)
+
+# Predicted probabilities of 30-day readmission
+gbm_pred_probs <- gbm_predictions$Yes
+
+head(gbm_predictions)
+```
+
+# Best F1 value for gradient boosting
+
+```{r}
+# Candidate classification thresholds
+thresholds <- seq(0.05, 0.95, by = 0.01)
+
+# Calculate F1-score at each threshold
+gbm_f1_scores <- sapply(thresholds, function(t) {
+
+  pred <- factor(
+    ifelse(gbm_pred_probs >= t, "Yes", "No"),
+    levels = c("Yes", "No")
+  )
+
+  tp <- sum(pred == "Yes" & gbm_truth == "Yes")
+  fp <- sum(pred == "Yes" & gbm_truth == "No")
+  fn <- sum(pred == "No"  & gbm_truth == "Yes")
+
+  2 * tp / (2 * tp + fp + fn)
+})
+
+# Identify threshold that maximizes F1
+gbm_best_threshold <- thresholds[which.max(gbm_f1_scores)]
+gbm_best_f1 <- max(gbm_f1_scores)
+
+gbm_best_threshold
+gbm_best_f1
+```
+
+## Confusion Matrix for Gradient Boosting
+
+```{r}
+# Classify observations using the optimal threshold
+gbm_predictions$pred_optimal <- factor(
+  ifelse(gbm_pred_probs >= gbm_best_threshold, "Yes", "No"),
+  levels = c("Yes", "No")
+)
+
+# Generate confusion matrix
+gbm_cm <- confusionMatrix(
+  data = gbm_predictions$pred_optimal,
+  reference = gbm_truth,
+  positive = "Yes"
+)
+
+gbm_cm
+```
+
+
+```{r}
+imp <- varImp(fit_tree)
+imp
+plot(imp, top = 15)
+```
+
+
+
+## AUC for each model
+
+```{r}
+sapply(prob, function(p) as.numeric(auc(roc(truth, p, levels = c("No", "Yes"), direction = "<"))))
+```
+
+
+## F1 against cutoff
+
+```{r}
+ggplot(f1_grid, aes(Cutoff, F1, color = Model)) +
+  geom_line(linewidth = 1) +
+  geom_point(data = best_cut, size = 3) +
+  theme_minimal() +
+  labs(title = "F1 by Cutoff", x = "Cutoff", y = "F1")
+```
+```{r}
+ref <- factor(truth, levels = c("Yes", "No"))
+
+cms_best <- lapply(best_cut$Model, function(m) {
+  ct   <- best_cut$Cutoff[best_cut$Model == m]
+  pred <- factor(ifelse(prob[[m]] > ct, "Yes", "No"), levels = c("Yes", "No"))
+  caret::confusionMatrix(pred, ref, positive = "Yes")
+})
+names(cms_best) <- best_cut$Model
+
+cms_best                       # full output for all four
+```
+
+
+## Variable Importance for Random Forest and Gradient Boosting
+
+```{r}
+# Importance from each model (caret rescales to 0-100)
+imp_rf  <- varImp(fit_rf)$importance
+imp_gbm <- varImp(fit_gbm)$importance
+
+# Top 15 for one model
+top_n <- function(imp, n = 15) {
+  imp |> tibble::rownames_to_column("Variable") |>
+    arrange(desc(Overall)) |> slice_head(n = n)
+}
+
+rf_top  <- top_n(imp_rf)
+gbm_top <- top_n(imp_gbm)
+
+
+# Random forest plot
+ggplot(rf_top, aes(reorder(Variable, Overall), Overall)) +
+  geom_col() + coord_flip() + theme_minimal() +
+  labs(title = "Random Forest: Variable Importance", x = NULL, y = "Importance (0-100)")
+
+# Gradient boosting plot
+ggplot(gbm_top, aes(reorder(Variable, Overall), Overall)) +
+  geom_col() + coord_flip() + theme_minimal() +
+  labs(title = "Gradient Boosting: Variable Importance", x = NULL, y = "Importance (0-100)")
+```
+
+# ROC curve
+
+```{r}
+rocs <- lapply(prob, function(p) roc(truth, p, levels = c("No", "Yes"),
+                                     direction = "<", quiet = TRUE))
+aucs <- sapply(rocs, function(r) as.numeric(auc(r)))
+
+roc_data_test <- bind_rows(lapply(names(rocs), function(m)
+  data.frame(FPR = 1 - rocs[[m]]$specificities,
+             TPR = rocs[[m]]$sensitivities,
+             Model = m)))
+
+roc_data_test$Model <- factor(roc_data_test$Model, levels = names(rocs),
+                              labels = paste0(names(rocs), " (AUC = ", round(aucs, 3), ")"))
+
+ggplot(roc_data_test, aes(x = FPR, y = TPR, color = Model)) +
+  geom_line(linewidth = 1) +
+  geom_abline(
+    intercept = 0,
+    slope = 1,
+    linetype = "dashed",
+    color = "black"
+  ) +
+  labs(
+    title = "ROC Curve Comparison",
+    x = "False Positive Rate",
+    y = "True Positive Rate",
+    color = "Model"
+  ) +
+  coord_equal() +
+  theme_minimal()
+```
+
+## Precision-recall curve
+
+```{r}
+pr_long <- bind_rows(lapply(names(prob), function(m)
+  data.frame(model = m,
+             truth = factor(truth, levels = c("Yes", "No")),   # event first, as in yardstick
+             prob  = prob[[m]])))
+pr_long$model <- factor(pr_long$model, levels = names(prob))
+
+pr_coords <- pr_long |> group_by(model) |> pr_curve(truth, prob)
+
+autoplot(pr_coords) +
+  labs(title = "Precision-Recall Curve Comparison - Test Data") +
+  theme_minimal()
+
+pr_aucs <- pr_long |> group_by(model) |> pr_auc(truth, prob)
+pr_aucs
+```
+
+## Calibration Plot
+
+```{r}
+y01 <- as.numeric(truth == "Yes")
+
+calibration_all <- bind_rows(lapply(names(prob), function(m)
+  data.frame(predicted = prob[[m]], readmitted_30 = y01) |>
+    mutate(bin = ntile(predicted, 10)) |>
+    group_by(bin) |>
+    summarise(
+      mean_predicted = mean(predicted),
+      observed = mean(readmitted_30)
+    ) |>
+    mutate(model = m)))
+
+ggplot(
+  calibration_all,
+  aes(
+    x = mean_predicted,
+    y = observed,
+    color = model,
+    group = model
+  )
+) +
+  geom_point(size = 2) +
+  geom_line() +
+  geom_abline(
+    intercept = 0,
+    slope = 1,
+    linetype = "dashed",
+    color = "black"
+  ) +
+  labs(
+    title = "Calibration Plot Comparison - Test Data",
+    x = "Mean Predicted Probability",
+    y = "Observed Readmission Proportion",
+    color = "Model"
+  ) +
+  theme_minimal()
+```
+
+## Confusion matrix (using adjusted threshold)
+
+```{r}
+threshold <- 0.15
+
+summarize_model <- function(p, cut = threshold) {
+  pred <- factor(ifelse(p > cut, "Yes", "No"), levels = c("Yes", "No"))
+  ref  <- factor(truth, levels = c("Yes", "No"))
+  cm   <- caret::confusionMatrix(pred, ref, positive = "Yes")
+  c(TP = unname(cm$table["Yes", "Yes"]), FP = unname(cm$table["Yes", "No"]),
+    FN = unname(cm$table["No", "Yes"]),  TN = unname(cm$table["No", "No"]),
+    Sensitivity = unname(cm$byClass["Sensitivity"]),
+    Specificity = unname(cm$byClass["Specificity"]),
+    Precision   = unname(cm$byClass["Pos Pred Value"]),
+    F1          = unname(cm$byClass["F1"]),
+    Accuracy    = unname(cm$overall["Accuracy"]))
+}
+
+conf_tab <- t(sapply(prob, summarize_model))
+knitr::kable(round(conf_tab, 3), caption = "Test set, threshold = 0.15")
+```
+
+
+```{r}
+summary_tab <- data.frame(
+  Model       = names(prob),
+  AUC         = round(aucs, 3),
+  PR_AUC      = round(pr_aucs$.estimate[match(names(prob), pr_aucs$model)], 3),
+  Sensitivity = round(conf_tab[, "Sensitivity"], 3),
+  Specificity = round(conf_tab[, "Specificity"], 3),
+  Precision   = round(conf_tab[, "Precision"], 3),
+  F1          = round(conf_tab[, "F1"], 3),
+  row.names   = NULL
+)
+knitr::kable(summary_tab, caption = "Test-set performance of all models")
+```
